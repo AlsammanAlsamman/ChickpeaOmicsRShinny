@@ -1,0 +1,420 @@
+library(shiny)
+library(shinydashboard)
+library(ggplot2)
+library(pheatmap)
+library(reshape2)
+library(DT)
+library(visNetwork)
+library(geomnet)
+library(igraph)
+library(dplyr)
+library(shinyjs)
+library(circlize)
+library(RColorBrewer)
+# pivot_longer
+library(tidyr)
+# geom_text_repel
+library(ggrepel)
+
+
+# Use renv to install GenomicRanges from Bioconductor
+#renv::install("GenomicRanges", type = "BiocManager")
+#BiocManager::install("GenomicRanges")
+
+# Load datasets – consider moving these outside the app if they are large
+data(CaExpressionCounts)
+data(CaExpressionMetadata)
+data(CaGenomeAnnotation)
+data(CaProteinEnrichment)
+data(CaProteinSequenceInfo)
+data(CaProteinInteractionNetwork)
+data(CaExpressionSignificance)
+data(CaGWAS)
+
+
+# Global variables
+global_geneExp <- NULL
+GWAS_available_traits <- unique(CaGWAS$phenotype)
+gene_expression_studies <- unique(CaExpressionSignificance$study)
+genomeannotationCols <- colnames(CaGenomeAnnotation)
+
+chromData <- data.frame(chr = rep(c("Ca1", "Ca2", "Ca3", "Ca4", "Ca5", "Ca6", "Ca7", "Ca8"), each = 2),
+                        start = c(1, 1, 1, 1, 1, 1, 1, 1),
+                        end = c(48359943, 36634854, 39989001, 49191682, 48169137, 59463898, 48961560, 16477302),
+                        acc = c("NC_021160.1", "NC_021161.1", "NC_021162.1", "NC_021163.1", "NC_021164.1", "NC_021165.1", "NC_021166.1", "NC_021167.1"))
+
+# make this global for multiomics plot
+assign("chromData", chromData, envir = .GlobalEnv)
+
+
+
+# UI Definition
+ui <- dashboardPage(
+    dashboardHeader(title = "ChickpeaOmicsR Shiny App"),
+    dashboardSidebar(
+        sidebarMenu(id = "selected_tab",
+            menuItem("Expression Heatmap", tabName = "plot_tab", icon = icon("chart-bar")),
+            menuItem("Interaction Network", tabName = "network_tab", icon = icon("project-diagram")),
+            menuItem("Enrichment Analysis", tabName = "enrichment_tab", icon = icon("chart-line")),
+            menuItem("GWAS Manhattan Plot", tabName = "gwas_tab", icon = icon("chart-area")),
+            menuItem("Results Tables", tabName = "results_table", icon = icon("th")),
+            menuItem("Multiomics Analysis", tabName = "multiomics_tab", icon = icon("chart-area")),
+            selectInput("data_type", "Select Data Type:",
+                choices = c("Pathway", "Trait", "Stress", "Gene"),
+                selected = "Trait"),
+            textAreaInput("keywords", "Enter Keywords or Gene IDs (one per line):", value = "Flowering"),
+            numericInput("pvalue", "P-value Threshold:", value = 0.05, min = 0, max = 1, step = 0.01),
+            numericInput("fdr", "FDR Threshold:", value = 0.05, min = 0, max = 1, step = 0.01),
+            actionButton("analyze", "Analyze"),
+            menuItem("Controls", icon = icon("sliders-h"),
+                sliderInput("plot_width", "Plot Width (px):", min = 400, max = 1200, value = 700),
+                sliderInput("plot_height", "Plot Height (px):", min = 400, max = 1200, value = 500),
+                sliderInput("axis_text_size", "Axis Text Size (pt):", min = 5, max = 30, value = 12),
+                numericInput("n_genes_to_show", "Number of Genes to Show:", value = 50, min = 1, step = 1)
+            )
+        )
+    ),
+    dashboardBody(
+        useShinyjs(),
+        tabItems(
+            tabItem(tabName = "plot_tab",
+                fluidRow(
+                    downloadButton("downloadPlot", "Download Plot", class = "btn-success"),
+                    box(width = 12, plotOutput("plot", height = "auto"), style = "overflow-x: auto;")
+                )
+            ),
+            tabItem(tabName = "table_tab",
+                fluidRow(
+                    downloadButton("downloadData", "Download Table", class = "btn-success"),
+                    box(width = 12, DTOutput("table"), style = "overflow-x: auto; font-size: 12px;"),
+                    div(id = "scrollMessage", "You can scroll the table vertically to see other columns.", 
+                        style = "color: red; font-size: 14px;")
+                )
+            ),
+            tabItem(tabName = "network_tab",
+                fluidRow(
+                    downloadButton("downloadNetwork", "Download Network", class = "btn-success"),
+                    box(width = 12, visNetworkOutput("network", height = "600px"), style = "overflow-x: auto;")
+                )
+            ),
+            tabItem(tabName = "enrichment_tab",
+                fluidRow(
+                    downloadButton("downloadEnrichmentPlot", "Download Enrichment Plot", class = "btn-success"),
+                    box(width = 12, plotOutput("enrichmentPlot", height = "auto"), style = "overflow-x: auto;")
+                )
+            ),
+            tabItem(tabName = "gwas_tab",
+                fluidRow(
+                    downloadButton("downloadGWASPlot", "Download GWAS Plot", class = "btn-success"),
+                    box(width = 12, plotOutput("gwasPlot", height = "auto"), style = "overflow-x: auto;")
+                )
+            ),
+            tabItem(tabName = "results_table",
+                fluidRow(
+                    tabsetPanel(
+                        tabPanel("Differential Expression Table", DTOutput("diffExpTable")),
+                        tabPanel("Network Table", DTOutput("networkTable")),
+                        tabPanel("Enrichment Table", DTOutput("enrichTable")),
+                        tabPanel("GWAS Table", DTOutput("gwasTable"))
+                    )
+                )
+            ),
+            tabItem(tabName = "multiomics_tab",
+                fluidRow(
+                    downloadButton("downloadMultiomicsPlot", "Download Multiomics Plot", class = "btn-success"),
+                    box(width = 12, plotOutput("multiomicsPlot", height = "auto"), style = "overflow-x: auto;")
+                )
+            )
+        )
+    )
+)
+
+generate_multiomics_plot <- function(gene_expr, gwas) {
+  # Merge datasets by geneid (inner join by default)
+  merged_data <- merge(gene_expr, gwas, by = "geneid", all = FALSE)
+  merged_data <- merged_data[1:100, ]  # limit for demo
+  
+  if (nrow(merged_data) == 0) {
+    stop("No common genes found between gene expression and GWAS datasets.")
+  }
+  
+  # Convert columns to numeric using suppressWarnings to avoid NA warnings if conversion fails
+  merged_data <- merged_data %>%
+    dplyr::mutate(
+      beta = suppressWarnings(as.numeric(beta)),
+      pvalue = suppressWarnings(as.numeric(pvalue)),
+      across(c(Cold, Development, Drought, Fusarium, Heat, Salinity), ~ suppressWarnings(as.numeric(.)))
+    )
+  
+  plot_data <- merged_data %>%
+    dplyr::select(geneid, Cold, Development, Drought, Fusarium, Heat, Salinity, 
+                  chr.x, start, end, beta, pvalue, phenotype) %>%
+    dplyr::distinct() %>%
+    tidyr::pivot_longer(
+      cols = c(Cold, Development, Drought, Fusarium, Heat, Salinity),
+      names_to = "condition", 
+      values_to = "log2FC"
+    ) %>%
+    dplyr::filter(!is.na(log2FC) | !is.na(beta))
+  
+  if (nrow(plot_data) == 0) {
+    stop("No data available after filtering NA values.")
+  }
+  
+  p <- ggplot2::ggplot(plot_data, aes(x = -log10(pvalue), y = log2FC)) +
+    ggplot2::geom_point(aes(color = condition, size = abs(beta)), alpha = 0.7) +
+    ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+    ggplot2::geom_vline(xintercept = -log10(0.05), linetype = "dashed", color = "gray50") +
+    ggrepel::geom_text_repel(
+      data = subset(plot_data, pvalue < 0.01 | abs(log2FC) > 2),
+      aes(label = geneid), size = 3, box.padding = 0.5, max.overlaps = 100
+    ) +
+    ggplot2::facet_wrap(~phenotype, scales = "free") +
+    ggplot2::scale_color_brewer(palette = "Set1") +
+    ggplot2::labs(
+      x = "-log10(GWAS p-value)", 
+      y = "Log2 Fold Change (Expression)",
+      title = "Multi-omics View: GWAS Associations and Gene Expression",
+      subtitle = "Bubble size represents GWAS effect size (beta)",
+      color = "Stress Condition",
+      size = "Effect Size (|β|)"
+    ) +
+    ggplot2::theme_minimal() +
+    ggplot2::theme(
+      legend.position = "bottom",
+      panel.grid.minor = element_blank(),
+      strip.text = element_text(face = "bold")
+    )
+  
+  return(p)
+}
+
+
+
+# Server Logic
+server <- function(input, output, session) {
+    # Update keywords based on selected data type
+    observeEvent(input$data_type, {
+        updateTextAreaInput(session, "keywords", value = switch(input$data_type,
+            Pathway = "Flowering",
+            Trait = paste(GWAS_available_traits, collapse = "\n"),
+            Stress = paste(gene_expression_studies, collapse = "\n"),
+            ""
+        ))
+    })
+    
+    # Run analysis when "Analyze" is clicked (compute once)
+    analysis <- eventReactive(input$analyze, {
+        handle_analysis(input, session)
+    })
+    
+    # Reactive values for each output plot
+    current_plot <- reactiveVal(NULL)
+    current_network <- reactiveVal(NULL)
+    current_enrichplot <- reactiveVal(NULL)
+    current_gwasplot <- reactiveVal(NULL)
+    
+    # Trigger analysis per tab based on sidebar selection
+    observeEvent(input$selected_tab, {
+        res <- analysis()
+        req(res)
+        if (input$selected_tab == "plot_tab" && !is.null(res$plot)) {
+            current_plot(res$plot + theme(axis.text = element_text(size = input$axis_text_size)))
+        } else if (input$selected_tab == "network_tab" && !is.null(res$network_view)) {
+            current_network(res$network_view)
+        } else if (input$selected_tab == "enrichment_tab" && !is.null(res$enrichplot)) {
+            current_enrichplot(res$enrichplot)
+        } else if (input$selected_tab == "gwas_tab" && !is.null(res$gwas_plot)) {
+            current_gwasplot(res$gwas_plot)
+        }
+    })
+
+    # New observer to re-render heatmap on each Analyze click if type is gene_expression
+    observeEvent(analysis(), {
+        res <- analysis()
+        if (!is.null(res$plot) && res$type == "gene_expression") {
+            current_plot(res$plot + theme(axis.text = element_text(size = input$axis_text_size)))
+        }
+    })
+    
+    # Render outputs
+    output$plot <- renderPlot({ current_plot() },
+        width = function() input$plot_width, height = function() input$plot_height)
+    
+    output$enrichmentPlot <- renderPlot({ current_enrichplot() },
+        width = function() input$plot_width, height = function() input$plot_height)
+    
+    output$gwasPlot <- renderPlot({ current_gwasplot() },
+        width = function() input$plot_width, height = function() input$plot_height)
+    
+    output$network <- renderVisNetwork({
+        req(analysis()$network_view)
+        visNetwork(analysis()$network_view$nodes, analysis()$network_view$edges) %>%
+            visOptions(highlightNearest = TRUE, nodesIdSelection = TRUE)
+    })
+    
+    output$table <- renderDT({
+        res <- analysis()
+        if (!is.null(res$table)) {
+            datatable(res$table,
+                      extensions = "Buttons",
+                      options = list(
+                          dom = 'Bfrtip',
+                          buttons = c('copy', 'csv', 'excel', 'pdf', 'print'),
+                          pageLength = 10,
+                          scrollX = TRUE,
+                          autoWidth = TRUE
+                      ))
+        }
+    })
+    
+    output$networkTable <- renderDT({
+        res <- analysis()
+        if (!is.null(res$network_table)) {
+            datatable(res$network_table,
+                      options = list(pageLength = 10, scrollX = TRUE, autoWidth = TRUE))
+        }
+    })
+    
+    output$enrichTable <- renderDT({
+        res <- analysis()
+        if (!is.null(res$enrich_table)) {
+            datatable(res$enrich_table,
+                      extensions = "Buttons",
+                      options = list(
+                          dom = 'Bfrtip',
+                          buttons = c('copy', 'csv', 'excel', 'pdf', 'print'),
+                          pageLength = 10,
+                          scrollX = TRUE,
+                          autoWidth = TRUE
+                      ))
+        }
+    })
+    
+    output$gwasTable <- renderDT({
+        res <- analysis()
+        if (!is.null(res$gwas_table)) {
+            datatable(res$gwas_table,
+                      options = list(pageLength = 10, scrollX = TRUE, autoWidth = TRUE))
+        }
+    })
+    
+    output$diffExpTable <- renderDT({
+        res <- analysis()
+        if (!is.null(res$table)) {
+            datatable(res$table,
+                      extensions = "Buttons",
+                      options = list(
+                          dom = 'Bfrtip',
+                          buttons = c('copy', 'csv', 'excel', 'pdf', 'print'),
+                          pageLength = 10,
+                          scrollX = TRUE,
+                          autoWidth = TRUE
+                      ))
+        }
+    })
+    
+    # Render Multiomics Plot
+    output$multiomicsPlot <- renderPlot({
+        res <- analysis()
+        req(res$table)  # ensure the result table exists
+        # Replace 'factor_col' and 'value_col' with actual column names from res$table
+        ggplot(res$table, aes(x = factor(factor_col), y = value_col)) +
+            geom_bar(stat = "identity") +
+            theme_minimal() +
+            ggtitle("Multiomics Static Plot")
+    }, width = function() input$plot_width, height = function() input$plot_height)
+    
+    # Download handler for Multiomics Plot
+    output$downloadMultiomicsPlot <- downloadHandler(
+        filename = function() "Multiomics_Plot.png",
+        content = function(file) {
+            ggsave(file, plot = last_plot(), device = "png",
+                   width = input$plot_width/100, height = input$plot_height/100, units = "in")
+        }
+    )
+    
+    # Download handlers (same as before)
+    output$downloadPlot <- downloadHandler(
+        filename = function() paste0("Gene_Expression_plot.png"),
+        content = function(file) {
+            ggsave(file, plot = current_plot(), device = "png",
+                   width = input$plot_width/100, height = input$plot_height/100, units = "in")
+        }
+    )
+    
+    output$downloadEnrichmentPlot <- downloadHandler(
+        filename = function() paste0("Gene_Expression_enrichment_plot.png"),
+        content = function(file) {
+            ggsave(file, plot = current_enrichplot(), device = "png",
+                   width = input$plot_width/100, height = input$plot_height/100, units = "in")
+        }
+    )
+    
+    output$downloadGWASPlot <- downloadHandler(
+        filename = function() paste0("Gene_Expression_gwas_plot.png"),
+        content = function(file) {
+            ggsave(file, plot = current_gwasplot(), device = "png",
+                   width = input$plot_width/100, height = input$plot_height/100, units = "in")
+        }
+    )
+    
+    output$downloadNetwork <- downloadHandler(
+        filename = function() paste0(input$analysis_type, "_network.html"),
+        content = function(file) {
+            res <- analysis()
+            if (!is.null(res$network_view)) {
+                visSave(current_network(), file = file)
+            }
+        }
+    )
+    
+    # Monitor "n_genes_to_show" changes if needed
+    observeEvent(input$n_genes_to_show, {
+        res <- analysis()
+        if (!is.null(res$plot) && res$type == "gene_expression") {
+            newPlot <- plot_gene_expression_heatmap(global_geneExp, n_genes_to_show = input$n_genes_to_show)
+            current_plot(newPlot + theme(axis.text = element_text(size = input$axis_text_size)))
+        }
+    })
+    
+    # Toggle a scroll message using shinyjs
+    observe({
+        shinyjs::show("scrollMessage")
+        invalidateLater(5000, session)
+        shinyjs::hide("scrollMessage")
+    })
+    
+    # New observer to re-render multiomics plot when the multiomics tab is selected
+    observeEvent(input$selected_tab, {
+        if (input$selected_tab == "multiomics_tab") {
+            res <- analysis()
+            req(res$table, res$gwas_table)  # ensure both result tables are available
+            output$multiomicsPlot <- renderPlot({
+                generate_multiomics_plot(res$table, res$gwas_table)
+            }, width = function() input$plot_width, height = function() input$plot_height)
+        }
+    })
+}
+
+handle_analysis <- function(input, session) {
+    keywords <- preprocessKeywords(input$keywords)
+    result <- runOmicsAnalysis(keywords, input$data_type, input$n_genes_to_show, input$pvalue, input$fdr)
+    if (!is.null(result$error)) {
+        showNotification(result$error, type = "error")
+        return(list(type = NULL))
+    }
+    list(
+        type = "gene_expression",
+        plot = result$plot,
+        table = result$table,
+        network_table = result$network_table,
+        network_view = result$network_view,
+        enrich_table = result$enrich_table,
+        gwas_table = result$gwas_table,
+        gwas_plot = result$gwas_plot,
+        enrichplot = result$enrichplot
+    )
+}
+
+shinyApp(ui = ui, server = server)

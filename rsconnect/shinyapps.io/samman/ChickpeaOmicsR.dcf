@@ -1,0 +1,10 @@
+name: ChickpeaOmicsR
+title:
+username: samman
+account: samman
+server: shinyapps.io
+hostUrl: https://api.shinyapps.io/v1
+appId: 16543714
+bundleId: 11511023
+url: https://samman.shinyapps.io/ChickpeaOmicsR/
+version: 1

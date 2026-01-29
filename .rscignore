@@ -1,0 +1,13 @@
+renv/
+renv.lock
+.Rprofile
+rsconnect/
+.git/
+.gitignore
+build/
+diagnose_multiomics.R
+diagnose_multiomics2.R
+multiomics_plot_data.RData
+multiomics_plot_params.rds
+checks.json
+ChickpeaOmicsR.Rproj
